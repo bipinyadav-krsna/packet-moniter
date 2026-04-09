@@ -19,7 +19,8 @@ import (
 	"github.com/rivo/tview"
 )
 
-// State Constants
+// ---- STATE TYPES & CONSTANTS ----
+
 type ConnState int
 
 const (
@@ -44,7 +45,6 @@ func (c ConnState) String() string {
 	}
 }
 
-// Connection Struct for tracking a conversation
 type Connection struct {
 	SrcIP     string
 	DstIP     string
@@ -70,34 +70,70 @@ type PacketLog struct {
 	RTT       int64  `json:"rtt_ms"`
 }
 
+type GlobalMetrics struct {
+	TotalPackets int
+	TotalBytes   int
+	TotalLoss    int
+	TotalRTTms   int64
+	RTTCount     int
+
+	ActiveConns int
+	AvgRTT      int64
+
+	RTTSeries []int64
+}
+
+// ---- GLOBALS & MUTEXES ----
+
 var (
-	// Tracker Mutexes
 	connMutex sync.Mutex
 	logMutex  sync.Mutex
 
-	// Tracker States
 	connections    = make(map[string]*Connection)
 	synTime        = make(map[string]time.Time)
 	lastSeq        = make(map[string]uint32)
 	lossCount      = make(map[string]int)
 	lastPayloadLen = make(map[string]uint32)
 
-	// JSON Logs
 	packetLogs []PacketLog
+
+	metrics = &GlobalMetrics{}
+	alerts  []string
 )
+
+// ---- MAIN ENGINE ----
 
 func main() {
 	iface := flag.String("interface", "eth0", "Network interface to monitor")
-	filter := flag.String("filter", "host 192.168.1.XXX and tcp port 443", "BPF filter string")
+	filterParam := flag.String("filter", "host 192.168.1.XXX and tcp port 443", "BPF filter string")
 	exportFile := flag.String("export", "logs.json", "JSON export filename")
 	flag.Parse()
 
-	// 1. Packet processing happens in the background.
-	go startPacketCapture(*iface, *filter)
+	// 1. Packet logic in background
+	go startPacketCapture(*iface, *filterParam)
 
-	// 2. Dashboard starts on the main thread
+	// 2. Advanced Multi-Panel Layout System
 	app := tview.NewApplication()
 
+	table := tview.NewTable().SetBorders(true).SetBordersColor(tcell.ColorDarkGray)
+	table.SetTitle(" 🌐 Active Connections ").SetTitleColor(tcell.ColorLightSkyBlue)
+
+	stats := tview.NewTextView().SetDynamicColors(true)
+	stats.SetTitle(" 📊 Global Stats ").SetBorder(true).SetTitleColor(tcell.ColorGold)
+
+	logs := tview.NewTextView().SetDynamicColors(true).SetScrollable(true)
+	logs.SetTitle(" 🚨 Alerts & Events ").SetBorder(true).SetTitleColor(tcell.ColorLightCoral)
+
+	// Constructing the flex boundaries
+	topFlex := tview.NewFlex().SetDirection(tview.FlexColumn).
+		AddItem(table, 0, 3, true).
+		AddItem(stats, 30, 0, false)
+
+	mainFlex := tview.NewFlex().SetDirection(tview.FlexRow).
+		AddItem(topFlex, 0, 2, true).
+		AddItem(logs, 0, 1, false)
+
+	// App & Interrupt Capture
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 	go func() {
@@ -112,24 +148,17 @@ func main() {
 		return event
 	})
 
-	table := tview.NewTable().SetBorders(true)
-
-	headers := []string{"Connection", "State", "RTT (ms)", "Bytes", "Losses", "Duration"}
-	for i, h := range headers {
-		table.SetCell(0, i, tview.NewTableCell(h).
-			SetTextColor(tcell.ColorYellow).
-			SetAlign(tview.AlignCenter))
-	}
-
+	// Refresher Node
 	go func() {
 		for {
-			time.Sleep(time.Second)
+			time.Sleep(1 * time.Second)
 			app.QueueUpdateDraw(func() {
-				updateTable(table)
+				updateDashboard(table, stats, logs)
 			})
 		}
 	}()
 
+	// GC and Leaks Preventers
 	go func() {
 		for {
 			time.Sleep(30 * time.Second)
@@ -137,7 +166,6 @@ func main() {
 			for key, conn := range connections {
 				if time.Since(conn.LastSeen) > 2*time.Minute {
 					delete(connections, key)
-					// Unidirectional keys for the map cleanup
 					srcKey := fmt.Sprintf("%s:%d", conn.SrcIP, conn.SrcPort)
 					dstKey := fmt.Sprintf("%s:%d", conn.DstIP, conn.DstPort)
 					delete(lastSeq, srcKey)
@@ -168,13 +196,12 @@ func main() {
 		}
 	}()
 
-	// Blocks until app is quit (Ctrl+C usually triggers this cleanly if intercepted, or Q)
-	// We'll let tview manage the UI until termination
-	if err := app.SetRoot(table, true).Run(); err != nil {
+	// Run Application Execution Loop
+	if err := app.SetRoot(mainFlex, true).Run(); err != nil {
 		panic(err)
 	}
 
-	// 3. Export to JSON after the application closes
+	// Final State JSON Drop
 	logMutex.Lock()
 	snapshot := make([]PacketLog, len(packetLogs))
 	copy(snapshot, packetLogs)
@@ -183,7 +210,7 @@ func main() {
 	exportToJSON(snapshot, *exportFile)
 }
 
-// ---- COMPONENT 1: PACKET CAPTURE ----
+// ---- ENGINE LAYER: CAPTURE & ANALYZE ----
 
 func startPacketCapture(device, filter string) {
 	snapshotLen := int32(65535)
@@ -192,7 +219,6 @@ func startPacketCapture(device, filter string) {
 
 	handle, err := pcap.OpenLive(device, snapshotLen, promiscuous, timeout)
 	if err != nil {
-		// Log fatal writes to stdout which interferes with tview, but if we fail to open, we want to crash early.
 		if appErrLog, appErr := os.OpenFile("error.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666); appErr == nil {
 			appErrLog.WriteString(fmt.Sprintf("Failed to open %s: %v\n", device, err))
 			appErrLog.Close()
@@ -215,8 +241,6 @@ func startPacketCapture(device, filter string) {
 	}
 }
 
-// ---- COMPONENT 2: ANALYSIS & STATE UPDATES ----
-
 func analyzePacket(packet gopacket.Packet) {
 	ipLayer := packet.Layer(layers.LayerTypeIPv4)
 	tcpLayer := packet.Layer(layers.LayerTypeTCP)
@@ -228,19 +252,39 @@ func analyzePacket(packet gopacket.Packet) {
 	ip, _ := ipLayer.(*layers.IPv4)
 	tcp, _ := tcpLayer.(*layers.TCP)
 
-	// Update State Thread-safely
 	connMutex.Lock()
 
 	conn := updateState(ip, tcp)
 	rtt := trackRTT(tcp, ip, conn)
 	detectLoss(ip, tcp, conn)
 
+	// Metrics Calculation
+	metrics.TotalPackets++
+	metrics.TotalBytes += len(tcp.Payload)
+	metrics.ActiveConns = len(connections)
+
+	var tl int
+	for _, l := range lossCount {
+		tl += l
+	}
+	metrics.TotalLoss = tl
+
+	// Alert Engine
+	bidirKey := fmt.Sprintf("%s:%d<->%s:%d", conn.SrcIP, conn.SrcPort, conn.DstIP, conn.DstPort)
+
+	// Alert detection (if thresholds crossed)
+	if conn.Losses > 5 {
+		addAlert(fmt.Sprintf("[red]High packet loss:[-] %s", bidirKey))
+	}
+	if conn.RTTms > 200 {
+		addAlert(fmt.Sprintf("[orange]High RTT (🐢):[-] %s", bidirKey))
+	}
+
 	flags := getTCPFlags(tcp)
 	pktType := classifyPacket(tcp)
 
 	connMutex.Unlock()
 
-	// Append to logs
 	logMutex.Lock()
 	packetLogs = append(packetLogs, PacketLog{
 		Timestamp: time.Now().Format(time.RFC3339),
@@ -256,9 +300,21 @@ func analyzePacket(packet gopacket.Packet) {
 	logMutex.Unlock()
 }
 
+// Alerts deduplicator
+func addAlert(msg string) {
+	stamp := time.Now().Format("15:04:05")
+	formatted := fmt.Sprintf("\\[[gray]%s[-]\\] %s", stamp, msg)
+
+	if len(alerts) == 0 || alerts[len(alerts)-1] != formatted {
+		alerts = append(alerts, formatted)
+		if len(alerts) > 50 {
+			alerts = alerts[len(alerts)-50:]
+		}
+	}
+}
+
 func updateState(ip *layers.IPv4, tcp *layers.TCP) *Connection {
 	var key string
-	// A generic bidirectional connection key
 	srcStr := fmt.Sprintf("%s:%d", ip.SrcIP, tcp.SrcPort)
 	dstStr := fmt.Sprintf("%s:%d", ip.DstIP, tcp.DstPort)
 	if srcStr > dstStr {
@@ -307,6 +363,17 @@ func trackRTT(tcp *layers.TCP, ip *layers.IPv4, conn *Connection) int64 {
 		if t, ok := synTime[key]; ok {
 			conn.RTTms = time.Since(t).Milliseconds()
 			delete(synTime, key)
+
+			metrics.TotalRTTms += conn.RTTms
+			metrics.RTTCount++
+			if metrics.RTTCount > 0 {
+				metrics.AvgRTT = metrics.TotalRTTms / int64(metrics.RTTCount)
+			}
+
+			metrics.RTTSeries = append(metrics.RTTSeries, conn.RTTms)
+			if len(metrics.RTTSeries) > 50 {
+				metrics.RTTSeries = metrics.RTTSeries[len(metrics.RTTSeries)-50:]
+			}
 		}
 	}
 	return conn.RTTms
@@ -367,14 +434,60 @@ func classifyPacket(tcp *layers.TCP) string {
 	}
 }
 
-// ---- COMPONENT 3: DASHBOARD ----
+// ---- DASHBOARD RENDERING ----
 
-func updateTable(table *tview.Table) {
+func drawRTTGraph(series []int64) string {
+	bars := []rune(" ▂▃▄▅▆▇█")
+	result := ""
+
+	for _, v := range series {
+		idx := int(v / 10)
+		if idx >= len(bars) {
+			idx = len(bars) - 1
+		}
+		result += string(bars[idx])
+	}
+	return result
+}
+
+func updateDashboard(table *tview.Table, stats *tview.TextView, logs *tview.TextView) {
 	connMutex.Lock()
 	defer connMutex.Unlock()
 
+	// 1. Stats Panel Build
+	statsText := fmt.Sprintf("\n [ivory]Packets:[-] [skyblue]%d[-]\n"+
+		" [ivory]Bytes:[-]   [skyblue]%d[-]\n"+
+		" [ivory]Active:[-]  [skyblue]%d[-]\n"+
+		" [ivory]Loss:[-]    [red]%d[-]\n"+
+		" [ivory]Avg RTT:[-] [gold]%d ms[-]\n\n"+
+		" [gold]RTT Sparkline:[-]\n [lightgreen]%s[-]",
+		metrics.TotalPackets,
+		metrics.TotalBytes,
+		metrics.ActiveConns,
+		metrics.TotalLoss,
+		metrics.AvgRTT,
+		drawRTTGraph(metrics.RTTSeries),
+	)
+	stats.SetText(statsText)
+
+	// 2. Alert Panel Build
+	var alertText string
+	for i := len(alerts) - 1; i >= 0; i-- {
+		alertText += alerts[i] + "\n"
+	}
+	logs.SetText(alertText)
+
+	// 3. Render Table
 	for i := table.GetRowCount() - 1; i > 0; i-- {
 		table.RemoveRow(i)
+	}
+
+	headers := []string{"Connection", "State", "RTT", "Bytes", "Loss", "Dur"}
+	for i, h := range headers {
+		table.SetCell(0, i, tview.NewTableCell(h).
+			SetTextColor(tcell.ColorGold).
+			SetAlign(tview.AlignCenter).
+			SetSelectable(false))
 	}
 
 	var activeConns []*Connection
@@ -382,30 +495,46 @@ func updateTable(table *tview.Table) {
 		activeConns = append(activeConns, conn)
 	}
 
-	// Sort by recently active connections
 	sort.Slice(activeConns, func(i, j int) bool {
 		return activeConns[i].LastSeen.After(activeConns[j].LastSeen)
 	})
 
 	for row, conn := range activeConns {
-		if row >= 20 { // Max rows to display
+		if row >= 20 {
 			break
 		}
 		r := row + 1
 		connStr := fmt.Sprintf("%s:%d <-> %s:%d", conn.SrcIP, conn.SrcPort, conn.DstIP, conn.DstPort)
 
-		table.SetCell(r, 0, tview.NewTableCell(connStr).SetAlign(tview.AlignLeft))
-		table.SetCell(r, 1, tview.NewTableCell(conn.State.String()).SetAlign(tview.AlignCenter))
-		table.SetCell(r, 2, tview.NewTableCell(fmt.Sprintf("%d", conn.RTTms)).SetAlign(tview.AlignCenter))
-		table.SetCell(r, 3, tview.NewTableCell(fmt.Sprintf("%d", conn.BytesSent)).SetAlign(tview.AlignCenter))
-		table.SetCell(r, 4, tview.NewTableCell(fmt.Sprintf("%d", conn.Losses)).SetAlign(tview.AlignCenter))
+		stateCell := tview.NewTableCell(conn.State.String()).SetAlign(tview.AlignCenter)
+		switch conn.State {
+		case STATE_ESTABLISHED:
+			stateCell.SetTextColor(tcell.ColorGreen)
+		case STATE_FIN_WAIT:
+			stateCell.SetTextColor(tcell.ColorYellow)
+		case STATE_CLOSED:
+			stateCell.SetTextColor(tcell.ColorCrimson)
+		case STATE_SYN_SENT:
+			stateCell.SetTextColor(tcell.ColorOrange)
+		}
+
+		table.SetCell(r, 0, tview.NewTableCell(connStr).SetAlign(tview.AlignLeft).SetTextColor(tcell.ColorIvory))
+		table.SetCell(r, 1, stateCell)
+		table.SetCell(r, 2, tview.NewTableCell(fmt.Sprintf("%d ms", conn.RTTms)).SetAlign(tview.AlignCenter).SetTextColor(tcell.ColorDarkCyan))
+		table.SetCell(r, 3, tview.NewTableCell(fmt.Sprintf("%d", conn.BytesSent)).SetAlign(tview.AlignCenter).SetTextColor(tcell.ColorSilver))
+
+		lossColor := tcell.ColorGreen
+		if conn.Losses > 0 {
+			lossColor = tcell.ColorRed
+		}
+		table.SetCell(r, 4, tview.NewTableCell(fmt.Sprintf("%d", conn.Losses)).SetAlign(tview.AlignCenter).SetTextColor(lossColor))
 
 		dur := time.Since(conn.StartTime).Round(time.Second)
-		table.SetCell(r, 5, tview.NewTableCell(dur.String()).SetAlign(tview.AlignCenter))
+		table.SetCell(r, 5, tview.NewTableCell(dur.String()).SetAlign(tview.AlignCenter).SetTextColor(tcell.ColorGray))
 	}
 }
 
-// ---- COMPONENT 4: EXPORT ----
+// ---- JSON EXPORT CORE ----
 
 func exportToJSON(logs []PacketLog, filename string) {
 	file, err := os.Create(filename)
