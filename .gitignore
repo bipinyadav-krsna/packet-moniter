@@ -1,0 +1,4 @@
+monitor
+logs.json
+*.pcap
+error.log
